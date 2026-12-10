@@ -861,8 +861,7 @@ impl DocLayout {
     pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
         let c = self.caret_on(pos, page_hint)?;
         let gx = goal_x.unwrap_or(c.x);
-        let page = self.pages.get(c.page)?;
-        let lines = page_lines(page, pos.story);
+        let lines = self.flow_lines(c.page, pos.story);
         let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir)).collect();
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
@@ -884,13 +883,32 @@ impl DocLayout {
             let off = l.para.off_at_x(l.li, gx - l.x);
             return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
         }
-        // Next/previous page.
+        // Next/previous page: its last (or first) line, in a table row the cell's across `gx`.
         let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
-        let p = self.pages.get(np)?;
-        let lines = page_lines(p, pos.story);
-        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
+        let lines = self.flow_lines(np, pos.story);
+        let l = in_row(&lines.iter().collect::<Vec<_>>(), gx, dir)?;
         let off = l.para.off_at_x(l.li, gx - l.x);
         Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+    }
+
+    /// The [`page_lines`] of page `pi` that Up and Down step through. In the body a table's
+    /// header rows repeated at the top of a page are left out (lines an earlier page already
+    /// shows): the caret can't stay in them, it would go back to the header rows at the top of
+    /// the table, so like Word it passes over them (#7661).
+    fn flow_lines(&self, pi: usize, story: StoryRef) -> Vec<LineHit<'_>> {
+        let Some(page) = self.pages.get(pi) else { return Vec::new() };
+        let mut lines = page_lines(page, story);
+        if story == StoryRef::Body && pi > 0 {
+            let shown_before = |l: &LineHit| {
+                self.index.get(&(story, l.path.clone())).is_some_and(|v| {
+                    v.iter().take_while(|(p, _)| *p < pi).any(|(p, ii)| {
+                        matches!(self.pages.get(*p).and_then(|pg| pg.items.get(*ii)), Some(Placed::Lines { l0, l1, .. }) if (*l0..*l1).contains(&l.li))
+                    })
+                })
+            };
+            lines.retain(|l| !shown_before(l));
+        }
+        lines
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)

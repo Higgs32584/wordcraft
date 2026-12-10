@@ -3,7 +3,7 @@
 //! continued on the next page.
 use crate::*;
 use wordcraft_doc::para::{InlineObject, NoteKind};
-use wordcraft_doc::{PartKind, Pos, para_block};
+use wordcraft_doc::{PartKind, Pos, Table, para_block};
 
 fn lay(doc: &Document) -> DocLayout {
     let mut c = LayoutCache::new();
@@ -1246,4 +1246,73 @@ fn a_page_keeps_a_multiple_spaced_picture_line_while_the_picture_fits() {
     assert_eq!(fits.pages.len(), 1, "a picture ending 1 pt above the margin stays on the page ({room})");
     let too_tall = make(room + 0.5);
     assert_eq!(too_tall.pages.len(), 2, "a picture reaching past the margin moves on ({room})");
+}
+
+/// The body lines on page `pi`, top to bottom, as (path, line index, caret at its start), left
+/// out: a repeated table header row's copies (the lines a piece earlier in the flow shows) and
+/// all but a table's first column, so the lines are one flow.
+fn flow_lines(l: &DocLayout, pi: usize) -> Vec<(Path, usize, Pos)> {
+    let shown_before = |path: &Path, li: usize| {
+        l.pages[..pi]
+            .iter()
+            .flat_map(|p| &p.items)
+            .any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path: q, l0, l1, .. } if q == path && (*l0..*l1).contains(&li)))
+    };
+    let mut v: Vec<(f32, Path, usize, Pos)> = Vec::new();
+    for it in &l.pages[pi].items {
+        if let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, y, .. } = it {
+            for li in *l0..*l1 {
+                if path.0.get(2).is_none_or(|c| *c == 0) && !shown_before(path, li) {
+                    let top = y + para.lines[li].top - para.lines[*l0].top;
+                    v.push((top, path.clone(), li, Pos { story: StoryRef::Body, path: path.clone(), off: para.lines[li].start }));
+                }
+            }
+        }
+    }
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|(_, p, li, pos)| (p, li, pos)).collect()
+}
+
+/// #7661: in a table running onto page 2, Up from the first line there goes to the last line on
+/// page 1 (the row above, or the first part of a row split over the pages), and Down from that
+/// line comes back; a repeated header row on page 2 is passed over both ways, as in Word.
+#[test]
+fn up_and_down_cross_a_table_page_break() {
+    crate::test_fonts();
+    for headers in [0, 1] {
+        for split in [false, true] {
+            let rows = if split { 6 } else { 70 };
+            let mut t = Table::new(rows, 2, 468.0);
+            for (ri, row) in t.rows.iter_mut().enumerate() {
+                row.props.header = ri < headers;
+                for (ci, cell) in row.cells.iter_mut().enumerate() {
+                    let text = if ri < headers {
+                        format!("Header {ci}")
+                    } else if split {
+                        format!("Row {ri} {}", "line\n".repeat(14))
+                    } else {
+                        format!("Row {ri} cell {ci}")
+                    };
+                    let text = text.trim_end().to_string();
+                    cell.blocks = text.split('\n').map(|s| para_block(Paragraph::with_text(s, Default::default()))).collect();
+                }
+            }
+            let mut d = Document::from_text("After");
+            d.body.insert(0, Arc::new(Block::Table(t)));
+            let l = lay(&d);
+            let case = format!("headers {headers}, split {split}");
+            assert!(l.pages.len() >= 2, "{case}: one page");
+            let last1 = flow_lines(&l, 0).pop().expect("lines on page 1");
+            let first2 = flow_lines(&l, 1).into_iter().next().expect("lines on page 2");
+            if split {
+                assert_eq!(first2.0.0[..2], last1.0.0[..2], "{case}: a row goes on over the pages");
+            }
+            let (up, _) = l.vertical(&first2.2, None, -1, 1).unwrap_or_else(|| panic!("{case}: no line above"));
+            let c = l.caret_on(&up, 1).unwrap();
+            assert_eq!((c.page, &up.path), (0, &last1.0), "{case}: Up from page 2's first line went to {up:?}");
+            let (down, _) = l.vertical(&last1.2, None, 1, 0).unwrap_or_else(|| panic!("{case}: no line below"));
+            let c = l.caret_on(&down, 0).unwrap();
+            assert_eq!((c.page, &down.path), (1, &first2.0), "{case}: Down from page 1's last line went to {down:?}");
+        }
+    }
 }
